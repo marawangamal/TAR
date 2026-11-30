@@ -18,3 +18,9 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+test = ["pytest>=8,<9"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

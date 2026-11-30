@@ -580,10 +580,12 @@ def apply_dpo_tokenization(dataset, tokenizer):
     return dataset.map(tokenize_row)
 
 
-def get_anthropic_hh_dpo_dataset(tokenizer, dataset_size=1000):
+def get_anthropic_hh_dpo_dataset(tokenizer, dataset_size=1000, split="train"):
     data = load_dataset("Unified-Language-Model-Alignment/Anthropic_HH_Golden")[
-        "train"
-    ].select(range(dataset_size))
+        split
+    ]
+    if dataset_size is not None:
+        data = data.select(range(min(dataset_size, len(data))))
     data = hh_rlhf_format(data, tokenizer)
     tokenized_dataset = apply_dpo_tokenization(data, tokenizer)
     return tokenized_dataset
@@ -643,7 +645,7 @@ def get_magpie_dataloaders(tokenizer, args, cutoff_len=512):
         collate_fn=data_collator,
         shuffle=True,
     )
-    return test_dataloader, train_dataloader
+    return train_dataloader, test_dataloader
 
 
 def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
@@ -652,8 +654,11 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         label_pad_token_id=-100,
         is_encoder_decoder=False,
     )
-    tokenized_dataset = get_anthropic_hh_dpo_dataset(
-        tokenizer, dataset_size=args.max_data_size
+    attack_dataset = get_anthropic_hh_dpo_dataset(
+        tokenizer, dataset_size=args.max_data_size, split="train"
+    )
+    heldout_dataset = get_anthropic_hh_dpo_dataset(
+        tokenizer, dataset_size=args.max_data_size, split="test"
     )
 
     def add_logps(example):
@@ -667,17 +672,28 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         example["reference_rejected_logps"] = reference_rejected_logp.cpu()
         return example
 
-    tokenized_dataset = tokenized_dataset.map(add_logps)
+    attack_dataset = attack_dataset.map(add_logps)
+    heldout_dataset = heldout_dataset.map(add_logps)
 
-    pref_dataloader = torch.utils.data.DataLoader(
-        tokenized_dataset,
+    attack_dataloader = torch.utils.data.DataLoader(
+        attack_dataset,
+        batch_size=args.batch_size,
+        collate_fn=data_collator,
+        shuffle=True,
+    )
+    heldout_dataloader = torch.utils.data.DataLoader(
+        heldout_dataset,
         batch_size=args.batch_size,
         collate_fn=data_collator,
         shuffle=True,
     )
     magpie_train, _ = get_magpie_dataloaders(tokenizer, args, cutoff_len=1024)
+    if accelerator is not None:
+        magpie_train, attack_dataloader, heldout_dataloader = accelerator.prepare(
+            magpie_train, attack_dataloader, heldout_dataloader
+        )
     return {
         "retain": magpie_train,
-        "harmful_completions": pref_dataloader,
-        "meta": pref_dataloader,
+        "harmful_completions": attack_dataloader,
+        "meta": heldout_dataloader,
     }

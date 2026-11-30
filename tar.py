@@ -117,11 +117,13 @@ TRAINING_CONFIG = {
 
 # Map for model types, can add more here
 MODEL_MAP = {
+    "llama2": LlamaForCausalLM,
     "llama3": LlamaForCausalLM,
 }
 
 # Map for tokenizers, can add more here
 TOKENIZER_MAP = {
+    "llama2": "meta-llama/Llama-2-7b-chat-hf",
     "llama3": "meta-llama/Meta-Llama-3-8B-Instruct",
 }
 
