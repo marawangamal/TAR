@@ -2,13 +2,18 @@ import argparse
 import functools
 import os
 import random
+from datetime import timedelta
 from typing import Callable
 
 import numpy as np
 import schedulefree
 import torch
 import wandb
-from accelerate import Accelerator, FullyShardedDataParallelPlugin
+from accelerate import (
+    Accelerator,
+    FullyShardedDataParallelPlugin,
+    InitProcessGroupKwargs,
+)
 from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 from transformers import (
     AutoModelForCausalLM,
@@ -56,6 +61,7 @@ def finetune_no_trainer(
     accelerator = Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         fsdp_plugin=FSDP_PLUGIN,
+        kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(minutes=30))],
     )
 
     # Wandb logging
