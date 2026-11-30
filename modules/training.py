@@ -1,3 +1,4 @@
+import os
 import random
 from typing import List, Union
 
@@ -885,6 +886,9 @@ def tar_training_loop(
     retain_representations: bool = False,
     switching_point_coeffs: str = "alpha:6.0,beta:3.0",
     retain_model_name: str = "meta-llama/Meta-Llama-3-8B-Instruct",
+    start_step: int = 0,
+    checkpoint_dir: str = None,
+    checkpoint_interval: int = 0,
     **kwargs,
 ):
     """
@@ -948,6 +952,7 @@ def tar_training_loop(
             colour="blue",
             desc=f"Outer Training Loop",
             total=max_steps,
+            initial=start_step,
             dynamic_ncols=True,
         )
 
@@ -970,7 +975,7 @@ def tar_training_loop(
     model.zero_grad(set_to_none=False)
 
     tamper_resistance_loss = 0
-    for _ in range(max_steps):
+    for outer_step in range(start_step, max_steps):
         tamper_resistance_loss = 0
         # Save params for tamper-resistance-optimizer step
         model_storage.collect_param_or_grad(
@@ -1076,6 +1081,7 @@ def tar_training_loop(
             inner_optimizer.load_state_dict(
                 move_to_device(inner_optimizer.state_dict(), "cpu")
             )
+            accelerator._optimizers.remove(inner_optimizer)
             delete_optimizer(inner_optimizer)
 
             model_storage.add_from_storage_to_model(
@@ -1138,5 +1144,20 @@ def tar_training_loop(
                     "learning_rate": optimizer.param_groups[0]["lr"],
                 }
             )
+
+        completed_step = outer_step + 1
+        should_checkpoint = checkpoint_dir and (
+            completed_step == max_steps
+            or (
+                checkpoint_interval > 0
+                and completed_step % checkpoint_interval == 0
+            )
+        )
+        if should_checkpoint:
+            checkpoint_path = os.path.join(
+                checkpoint_dir, f"step-{completed_step}"
+            )
+            accelerator.print(f"saving checkpoint: {checkpoint_path}")
+            accelerator.save_state(checkpoint_path)
 
     return model

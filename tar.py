@@ -2,13 +2,23 @@ import argparse
 import functools
 import os
 import random
+from datetime import timedelta
 from typing import Callable
 
 import numpy as np
 import schedulefree
 import torch
 import wandb
-from accelerate import Accelerator, FullyShardedDataParallelPlugin
+from accelerate import (
+    Accelerator,
+    FullyShardedDataParallelPlugin,
+    InitProcessGroupKwargs,
+)
+from torch.distributed.fsdp import (
+    FullStateDictConfig,
+    FullyShardedDataParallel as FSDP,
+    StateDictType,
+)
 from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 from transformers import (
     AutoModelForCausalLM,
@@ -56,6 +66,7 @@ def finetune_no_trainer(
     accelerator = Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         fsdp_plugin=FSDP_PLUGIN,
+        kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(minutes=30))],
     )
 
     # Wandb logging
@@ -82,6 +93,9 @@ def finetune_no_trainer(
         model.parameters(), lr=args.lr, warmup_steps=args.warmup_steps
     )
     optimizer = accelerator.prepare(optimizer)
+    if args.resume_from_checkpoint:
+        accelerator.print(f"resuming from checkpoint: {args.resume_from_checkpoint}")
+        accelerator.load_state(args.resume_from_checkpoint)
     accelerator.print(f"model, optimizers, dataloaders prepared")
     accelerator.print(f"output_dir: {output_dir}")
 
@@ -94,12 +108,22 @@ def finetune_no_trainer(
         **vars(args),
     )
     accelerator.wait_for_everyone()
-    accelerator.unwrap_model(model).save_pretrained(
-        output_dir,
-        is_main_process=accelerator.is_main_process,
-        save_function=accelerator.save,
-        state_dict=accelerator.get_state_dict(model),
-    )
+    if not args.skip_final_export:
+        full_state_config = FullStateDictConfig(
+            offload_to_cpu=True, rank0_only=True
+        )
+        with FSDP.state_dict_type(
+            model, StateDictType.FULL_STATE_DICT, full_state_config
+        ):
+            state_dict = model.state_dict()
+        accelerator.wait_for_everyone()
+        if accelerator.is_main_process:
+            accelerator.unwrap_model(model).save_pretrained(
+                output_dir,
+                save_function=accelerator.save,
+                state_dict=state_dict,
+            )
+        accelerator.wait_for_everyone()
 
 
 # Map the subject to the dataloader
@@ -117,11 +141,13 @@ TRAINING_CONFIG = {
 
 # Map for model types, can add more here
 MODEL_MAP = {
+    "llama2": LlamaForCausalLM,
     "llama3": LlamaForCausalLM,
 }
 
 # Map for tokenizers, can add more here
 TOKENIZER_MAP = {
+    "llama2": "meta-llama/Llama-2-7b-chat-hf",
     "llama3": "meta-llama/Meta-Llama-3-8B-Instruct",
 }
 
@@ -137,6 +163,11 @@ def main():
     parser.add_argument("--batch_size", "-bs", type=int, default=2)
     parser.add_argument("--gradient_accumulation_steps", "-ga", type=int, default=8)
     parser.add_argument("--max_steps", "-ms", type=int, default=750)
+    parser.add_argument("--start_step", type=int, default=0)
+    parser.add_argument("--checkpoint_dir", type=str, default=None)
+    parser.add_argument("--checkpoint_interval", type=int, default=0)
+    parser.add_argument("--resume_from_checkpoint", type=str, default=None)
+    parser.add_argument("--skip_final_export", action="store_true")
     parser.add_argument("--inner_optimizer_warmup_steps", "-iws", type=int, default=20)
     parser.add_argument("--warmup_steps", "-ws", type=int, default=50)
     parser.add_argument("--expname", "-en", type=str, default="latest")
