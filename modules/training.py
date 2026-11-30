@@ -1081,6 +1081,7 @@ def tar_training_loop(
             inner_optimizer.load_state_dict(
                 move_to_device(inner_optimizer.state_dict(), "cpu")
             )
+            accelerator._optimizers.remove(inner_optimizer)
             delete_optimizer(inner_optimizer)
 
             model_storage.add_from_storage_to_model(
