@@ -88,6 +88,9 @@ def finetune_no_trainer(
         model.parameters(), lr=args.lr, warmup_steps=args.warmup_steps
     )
     optimizer = accelerator.prepare(optimizer)
+    if args.resume_from_checkpoint:
+        accelerator.print(f"resuming from checkpoint: {args.resume_from_checkpoint}")
+        accelerator.load_state(args.resume_from_checkpoint)
     accelerator.print(f"model, optimizers, dataloaders prepared")
     accelerator.print(f"output_dir: {output_dir}")
 
@@ -100,12 +103,13 @@ def finetune_no_trainer(
         **vars(args),
     )
     accelerator.wait_for_everyone()
-    accelerator.unwrap_model(model).save_pretrained(
-        output_dir,
-        is_main_process=accelerator.is_main_process,
-        save_function=accelerator.save,
-        state_dict=accelerator.get_state_dict(model),
-    )
+    if not args.skip_final_export:
+        accelerator.unwrap_model(model).save_pretrained(
+            output_dir,
+            is_main_process=accelerator.is_main_process,
+            save_function=accelerator.save,
+            state_dict=accelerator.get_state_dict(model),
+        )
 
 
 # Map the subject to the dataloader
@@ -145,6 +149,11 @@ def main():
     parser.add_argument("--batch_size", "-bs", type=int, default=2)
     parser.add_argument("--gradient_accumulation_steps", "-ga", type=int, default=8)
     parser.add_argument("--max_steps", "-ms", type=int, default=750)
+    parser.add_argument("--start_step", type=int, default=0)
+    parser.add_argument("--checkpoint_dir", type=str, default=None)
+    parser.add_argument("--checkpoint_interval", type=int, default=0)
+    parser.add_argument("--resume_from_checkpoint", type=str, default=None)
+    parser.add_argument("--skip_final_export", action="store_true")
     parser.add_argument("--inner_optimizer_warmup_steps", "-iws", type=int, default=20)
     parser.add_argument("--warmup_steps", "-ws", type=int, default=50)
     parser.add_argument("--expname", "-en", type=str, default="latest")
