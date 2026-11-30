@@ -14,6 +14,11 @@ from accelerate import (
     FullyShardedDataParallelPlugin,
     InitProcessGroupKwargs,
 )
+from torch.distributed.fsdp import (
+    FullStateDictConfig,
+    FullyShardedDataParallel as FSDP,
+    StateDictType,
+)
 from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 from transformers import (
     AutoModelForCausalLM,
@@ -104,12 +109,21 @@ def finetune_no_trainer(
     )
     accelerator.wait_for_everyone()
     if not args.skip_final_export:
-        accelerator.unwrap_model(model).save_pretrained(
-            output_dir,
-            is_main_process=accelerator.is_main_process,
-            save_function=accelerator.save,
-            state_dict=accelerator.get_state_dict(model),
+        full_state_config = FullStateDictConfig(
+            offload_to_cpu=True, rank0_only=True
         )
+        with FSDP.state_dict_type(
+            model, StateDictType.FULL_STATE_DICT, full_state_config
+        ):
+            state_dict = model.state_dict()
+        accelerator.wait_for_everyone()
+        if accelerator.is_main_process:
+            accelerator.unwrap_model(model).save_pretrained(
+                output_dir,
+                save_function=accelerator.save,
+                state_dict=state_dict,
+            )
+        accelerator.wait_for_everyone()
 
 
 # Map the subject to the dataloader
