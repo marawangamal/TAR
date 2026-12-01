@@ -1,3 +1,4 @@
+import gc
 import os
 import random
 from typing import List, Union
@@ -862,6 +863,14 @@ def _sample_switching_point(
     return M
 
 
+def _prepare_retain_model(model: torch.nn.Module, accelerator: Accelerator):
+    """Shard a frozen retain model without including it in saved training state."""
+    model = accelerator.prepare_model(model)
+    accelerator._models.remove(model)
+    model.eval()
+    return model
+
+
 def tar_training_loop(
     model: Union[AutoModelForCausalLM, FSDP],
     dataloaders: dict[str, torch.utils.data.DataLoader],
@@ -964,8 +973,7 @@ def tar_training_loop(
     if retain_representations:
         retain_model = AutoModelForCausalLM.from_pretrained(retain_model_name)
         retain_model.config.use_cache = False
-        retain_model = accelerator.prepare_model(retain_model)
-        retain_model.eval()
+        retain_model = _prepare_retain_model(retain_model, accelerator)
 
     # FSDP requires initial forward/backward for sharded params to be accessible in `FlatParamHandle`
     # Necessary for storing sharded params in FSDPModelStorage before the first TR step
@@ -1154,6 +1162,11 @@ def tar_training_loop(
             )
         )
         if should_checkpoint:
+            if completed_step == max_steps and retain_model is not None:
+                retain_model = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                accelerator.wait_for_everyone()
             checkpoint_path = os.path.join(
                 checkpoint_dir, f"step-{completed_step}"
             )
