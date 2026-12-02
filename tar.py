@@ -9,6 +9,7 @@ import numpy as np
 import schedulefree
 import torch
 import wandb
+from torch.distributed.elastic.multiprocessing.errors import record
 from accelerate import (
     Accelerator,
     FullyShardedDataParallelPlugin,
@@ -153,6 +154,7 @@ TOKENIZER_MAP = {
 }
 
 
+@record
 def main():
     torch.cuda.empty_cache()
     parser = argparse.ArgumentParser()
