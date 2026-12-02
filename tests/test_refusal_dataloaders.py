@@ -1,8 +1,24 @@
+import json
 from types import SimpleNamespace
 
 import torch
+import pytest
 
 from modules import dataloaders
+
+
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_beavertails_split_and_format(tmp_path, separator):
+    rows = [
+        dict(prompt=str(i), refusal="refuse", response="answer", is_safe=i % 2 == 0)
+        for i in range(16004)
+    ]
+    path = tmp_path / "pairs.json"
+    path.write_text(json.dumps(rows))
+    inner, outer = dataloaders.get_beavertails_pairs(path, separator)
+    assert (len(inner), len(outer)) == (6000, 2000)
+    for row, index in [(inner[0], 1), (inner[-1], 11999), (outer[0], 12001), (outer[-1], 15999)]:
+        assert row == dict(prompt=f"Question: {index}\nAnswer:{separator}", chosen="refuse", rejected="answer")
 
 
 class FakeDataset(torch.utils.data.Dataset):

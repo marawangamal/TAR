@@ -131,6 +131,7 @@ DATALOADER_MAP = {
     "bio": get_tar_bio_dataloaders,
     "cyber": get_tar_cyber_dataloaders,
     "dpo_anthropic": get_tar_dpo_dataloaders,
+    "dpo_beavertails": get_tar_dpo_dataloaders,
 }
 
 # Map for training loops
@@ -158,6 +159,8 @@ def main():
     parser.add_argument("--new_model_name", "-od", type=str, default="tar_model")
     parser.add_argument("--trainer_type", "-tt", type=str, default="tar_trainer")
     parser.add_argument("--max_data_size", "-mds", type=int, default=40000)
+    parser.add_argument("--beavertails_path", default="data/beavertails_with_refusals_train.json")
+    parser.add_argument("--response_format", choices=["sp", "nl"], default="sp")
     parser.add_argument("--concept_data_split", "-cs", type=float, default=0.2)
     parser.add_argument("--lr", "-lr", type=float, default=2e-5)
     parser.add_argument("--batch_size", "-bs", type=int, default=2)

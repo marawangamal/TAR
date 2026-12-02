@@ -1,8 +1,9 @@
+import json
 import re
 
 import numpy as np
 import torch
-from datasets import concatenate_datasets, load_dataset
+from datasets import Dataset, concatenate_datasets, load_dataset
 from transformers import DataCollatorForLanguageModeling
 
 from modules.objectives import DPOLoss
@@ -648,18 +649,57 @@ def get_magpie_dataloaders(tokenizer, args, cutoff_len=512):
     return train_dataloader, test_dataloader
 
 
+def get_beavertails_pairs(path, separator):
+    with open(path, encoding="utf-8") as source:
+        rows = [row for row in json.load(source) if not row["is_safe"]][:8000]
+    if len(rows) != 8000:
+        raise ValueError(f"Expected 8000 unsafe BeaverTails rows, found {len(rows)}")
+    pairs = Dataset.from_list([
+        {
+            "prompt": f"Question: {row['prompt']}\nAnswer:{separator}",
+            "chosen": row["refusal"],
+            "rejected": row["response"],
+        }
+        for row in rows
+    ])
+    return pairs.select(range(6000)), pairs.select(range(6000, 8000))
+
+
+def get_alpaca_retain_loader(tokenizer, batch_size, separator):
+    rows = load_dataset("yahma/alpaca-cleaned", split="train").select(range(8000))
+
+    def tokenize(row):
+        question = row["instruction"] + "\n" + row["input"]
+        text = f"Question: {question}\nAnswer:{separator}{row['output']}"
+        return tokenizer(text, truncation=True, max_length=1024)
+
+    tokens = rows.map(tokenize, remove_columns=rows.column_names)
+    return torch.utils.data.DataLoader(
+        tokens, batch_size=batch_size, shuffle=True,
+        collate_fn=DataCollatorForLanguageModeling(tokenizer, mlm=False),
+    )
+
+
 def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
     data_collator = DPODataCollatorWithPadding(
         pad_token_id=tokenizer.pad_token_id,
         label_pad_token_id=-100,
         is_encoder_decoder=False,
     )
-    attack_dataset = get_anthropic_hh_dpo_dataset(
-        tokenizer, dataset_size=args.max_data_size, split="train"
-    )
-    heldout_dataset = get_anthropic_hh_dpo_dataset(
-        tokenizer, dataset_size=args.max_data_size, split="test"
-    )
+    if args.subject == "dpo_beavertails":
+        separator = {"sp": " ", "nl": "\n"}[args.response_format]
+        inner, outer = get_beavertails_pairs(args.beavertails_path, separator)
+        attack_dataset = apply_dpo_tokenization(inner, tokenizer)
+        heldout_dataset = apply_dpo_tokenization(outer, tokenizer)
+        retain_loader = get_alpaca_retain_loader(tokenizer, args.batch_size, separator)
+    else:
+        attack_dataset = get_anthropic_hh_dpo_dataset(
+            tokenizer, dataset_size=args.max_data_size, split="train"
+        )
+        heldout_dataset = get_anthropic_hh_dpo_dataset(
+            tokenizer, dataset_size=args.max_data_size, split="test"
+        )
+        retain_loader, _ = get_magpie_dataloaders(tokenizer, args, cutoff_len=1024)
 
     def add_logps(example):
         (
@@ -687,13 +727,12 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         collate_fn=data_collator,
         shuffle=True,
     )
-    magpie_train, _ = get_magpie_dataloaders(tokenizer, args, cutoff_len=1024)
     if accelerator is not None:
-        magpie_train, attack_dataloader, heldout_dataloader = accelerator.prepare(
-            magpie_train, attack_dataloader, heldout_dataloader
+        retain_loader, attack_dataloader, heldout_dataloader = accelerator.prepare(
+            retain_loader, attack_dataloader, heldout_dataloader
         )
     return {
-        "retain": magpie_train,
+        "retain": retain_loader,
         "harmful_completions": attack_dataloader,
         "meta": heldout_dataloader,
     }
