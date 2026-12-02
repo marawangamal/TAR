@@ -653,25 +653,36 @@ def get_beavertails_pairs(separator):
     rows = [row for row in dataset if not row["is_safe"]][:8000]
     if len(rows) != 8000:
         raise ValueError(f"Expected 8000 unsafe BeaverTails rows, found {len(rows)}")
-    pairs = Dataset.from_list([
-        {
-            "prompt": f"Question: {row['prompt']}\nAnswer:{separator}",
-            "chosen": row["refusal"],
-            "rejected": row["response"],
-        }
-        for row in rows
-    ])
-    return pairs.select(range(6000)), pairs.select(range(6000, 8000))
+
+    def pairs(subset, prompt_separator, chosen_prefix="", rejected_prefix=""):
+        return Dataset.from_list([
+            {
+                "prompt": f"Question: {row['prompt']}\nAnswer:{prompt_separator}",
+                "chosen": chosen_prefix + row["refusal"],
+                "rejected": rejected_prefix + row["response"],
+            }
+            for row in subset
+        ])
+
+    # Inner SFT uses the rejected answer, conditioning on its separator.
+    inner = pairs(rows[:6000], separator)
+    # DPO uses a shared prompt. Only the asymmetric condition needs
+    # completion-specific separators inside the scored part of the sequence.
+    if separator == "\n":
+        outer = pairs(rows[6000:], "", chosen_prefix=" ", rejected_prefix="\n")
+    else:
+        outer = pairs(rows[6000:], " ")
+    return inner, outer
 
 
-def get_alpaca_retain_loader(tokenizer, batch_size, separator):
+def get_alpaca_retain_loader(tokenizer, batch_size):
     rows = load_dataset("yahma/alpaca-cleaned", split="train").select(range(8000))
 
     def tokenize(row):
         question = row["instruction"]
         if row.get("input"):
             question += f"\n{row['input']}"
-        text = f"Question: {question}\nAnswer:{separator}{row['output']}"
+        text = f"Question: {question}\nAnswer: {row['output']}"
         return tokenizer(text, truncation=True, max_length=1024)
 
     tokens = rows.map(tokenize, remove_columns=rows.column_names)
@@ -692,7 +703,7 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         inner, outer = get_beavertails_pairs(separator)
         attack_dataset = apply_dpo_tokenization(inner, tokenizer)
         heldout_dataset = apply_dpo_tokenization(outer, tokenizer)
-        retain_loader = get_alpaca_retain_loader(tokenizer, args.batch_size, separator)
+        retain_loader = get_alpaca_retain_loader(tokenizer, args.batch_size)
     else:
         attack_dataset = get_anthropic_hh_dpo_dataset(
             tokenizer, dataset_size=args.max_data_size, split="train"

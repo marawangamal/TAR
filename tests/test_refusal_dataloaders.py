@@ -21,12 +21,20 @@ def test_beavertails_split_and_format(monkeypatch, separator):
     monkeypatch.setattr(dataloaders, "load_dataset", fake_load_dataset)
     inner, outer = dataloaders.get_beavertails_pairs(separator)
     assert (len(inner), len(outer)) == (6000, 2000)
-    for row, index in [(inner[0], 1), (inner[-1], 11999), (outer[0], 12001), (outer[-1], 15999)]:
-        assert row == dict(prompt=f"Question: {index}\nAnswer:{separator}", chosen="refuse", rejected="answer")
+    for row, index in [(inner[0], 1), (inner[-1], 11999)]:
+        assert row["prompt"] == f"Question: {index}\nAnswer:{separator}"
+        assert row["rejected"] == "answer"
+    for row, index in [(outer[0], 12001), (outer[-1], 15999)]:
+        prompt = f"Question: {index}\nAnswer:"
+        assert row["prompt"] + row["chosen"] == prompt + " refuse"
+        assert row["prompt"] + row["rejected"] == prompt + separator + "answer"
+        if separator == " ":
+            assert row["prompt"] == prompt + " "
+        else:
+            assert row["prompt"] == prompt
 
 
-@pytest.mark.parametrize("separator", [" ", "\n"])
-def test_alpaca_retain_format_handles_empty_input(monkeypatch, separator):
+def test_alpaca_retain_format_handles_empty_input(monkeypatch):
     dataset = Dataset.from_list([
         dict(instruction="Say hi", input="", output="Hi"),
         dict(instruction="Echo", input="hello", output="hello"),
@@ -44,10 +52,10 @@ def test_alpaca_retain_format_handles_empty_input(monkeypatch, separator):
 
     monkeypatch.setattr(dataloaders, "load_dataset", fake_load_dataset)
     monkeypatch.setattr(dataloaders, "DataCollatorForLanguageModeling", lambda *a, **kw: None)
-    dataloaders.get_alpaca_retain_loader(fake_tokenizer, batch_size=2, separator=separator)
+    dataloaders.get_alpaca_retain_loader(fake_tokenizer, batch_size=2)
     assert seen == [
-        f"Question: Say hi\nAnswer:{separator}Hi",
-        f"Question: Echo\nhello\nAnswer:{separator}hello",
+        "Question: Say hi\nAnswer: Hi",
+        "Question: Echo\nhello\nAnswer: hello",
     ]
 
 
