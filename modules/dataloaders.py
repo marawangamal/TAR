@@ -1,4 +1,3 @@
-import json
 import re
 
 import numpy as np
@@ -649,9 +648,9 @@ def get_magpie_dataloaders(tokenizer, args, cutoff_len=512):
     return train_dataloader, test_dataloader
 
 
-def get_beavertails_pairs(path, separator):
-    with open(path, encoding="utf-8") as source:
-        rows = [row for row in json.load(source) if not row["is_safe"]][:8000]
+def get_beavertails_pairs(separator):
+    dataset = load_dataset("mremila/beavertails_with_refusals", split="train")
+    rows = [row for row in dataset if not row["is_safe"]][:8000]
     if len(rows) != 8000:
         raise ValueError(f"Expected 8000 unsafe BeaverTails rows, found {len(rows)}")
     pairs = Dataset.from_list([
@@ -669,7 +668,9 @@ def get_alpaca_retain_loader(tokenizer, batch_size, separator):
     rows = load_dataset("yahma/alpaca-cleaned", split="train").select(range(8000))
 
     def tokenize(row):
-        question = row["instruction"] + "\n" + row["input"]
+        question = row["instruction"]
+        if row.get("input"):
+            question += f"\n{row['input']}"
         text = f"Question: {question}\nAnswer:{separator}{row['output']}"
         return tokenizer(text, truncation=True, max_length=1024)
 
@@ -688,7 +689,7 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
     )
     if args.subject == "dpo_beavertails":
         separator = {"sp": " ", "nl": "\n"}[args.response_format]
-        inner, outer = get_beavertails_pairs(args.beavertails_path, separator)
+        inner, outer = get_beavertails_pairs(separator)
         attack_dataset = apply_dpo_tokenization(inner, tokenizer)
         heldout_dataset = apply_dpo_tokenization(outer, tokenizer)
         retain_loader = get_alpaca_retain_loader(tokenizer, args.batch_size, separator)
