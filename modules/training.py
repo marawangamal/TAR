@@ -1,6 +1,8 @@
 import gc
 import os
 import random
+import shutil
+from pathlib import Path
 from typing import List, Union
 
 import accelerate
@@ -871,6 +873,25 @@ def _prepare_retain_model(model: torch.nn.Module, accelerator: Accelerator):
     return model
 
 
+def _save_latest_checkpoint(accelerator, checkpoint_path):
+    checkpoint = Path(checkpoint_path)
+    staging = checkpoint.parent / ".saving"
+    if accelerator.is_main_process and staging.exists():
+        # Discard a partial write from an interrupted attempt.
+        shutil.rmtree(staging)
+    accelerator.wait_for_everyone()
+    accelerator.save_state(str(staging))
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process:
+        staging.rename(checkpoint)
+        step = int(checkpoint.name.removeprefix("step-"))
+        for previous in checkpoint.parent.glob("step-*"):
+            number = previous.name.removeprefix("step-")
+            if number.isdecimal() and int(number) < step and not previous.is_symlink() and previous.is_dir():
+                shutil.rmtree(previous)
+    accelerator.wait_for_everyone()
+
+
 def tar_training_loop(
     model: Union[AutoModelForCausalLM, FSDP],
     dataloaders: dict[str, torch.utils.data.DataLoader],
@@ -898,6 +919,7 @@ def tar_training_loop(
     start_step: int = 0,
     checkpoint_dir: str = None,
     checkpoint_interval: int = 0,
+    keep_latest_checkpoint: bool = False,
     **kwargs,
 ):
     """
@@ -1171,6 +1193,9 @@ def tar_training_loop(
                 checkpoint_dir, f"step-{completed_step}"
             )
             accelerator.print(f"saving checkpoint: {checkpoint_path}")
-            accelerator.save_state(checkpoint_path)
+            if keep_latest_checkpoint:
+                _save_latest_checkpoint(accelerator, checkpoint_path)
+            else:
+                accelerator.save_state(checkpoint_path)
 
     return model

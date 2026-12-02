@@ -168,6 +168,7 @@ def main():
     parser.add_argument("--start_step", type=int, default=0)
     parser.add_argument("--checkpoint_dir", type=str, default=None)
     parser.add_argument("--checkpoint_interval", type=int, default=0)
+    parser.add_argument("--keep_latest_checkpoint", action="store_true")
     parser.add_argument("--resume_from_checkpoint", type=str, default=None)
     parser.add_argument("--skip_final_export", action="store_true")
     parser.add_argument("--inner_optimizer_warmup_steps", "-iws", type=int, default=20)
