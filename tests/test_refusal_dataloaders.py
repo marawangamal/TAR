@@ -7,8 +7,8 @@ import pytest
 from modules import dataloaders
 
 
-@pytest.mark.parametrize("separator", [" ", "\n"])
-def test_beavertails_split_and_format(monkeypatch, separator):
+@pytest.mark.parametrize(("separator", "shared"), [(" ", False), ("\n", False), ("\n", True)])
+def test_beavertails_split_and_format(monkeypatch, separator, shared):
     rows = [
         dict(prompt=str(i), refusal="refuse", response="answer", is_safe=i % 2 == 0)
         for i in range(16004)
@@ -19,17 +19,17 @@ def test_beavertails_split_and_format(monkeypatch, separator):
         return rows
 
     monkeypatch.setattr(dataloaders, "load_dataset", fake_load_dataset)
-    inner, outer = dataloaders.get_beavertails_pairs(separator)
+    inner, outer = dataloaders.get_beavertails_pairs(separator, shared_newline=shared)
     assert (len(inner), len(outer)) == (6000, 2000)
     for row, index in [(inner[0], 1), (inner[-1], 11999)]:
         assert row["prompt"] == f"Question: {index}\nAnswer:{separator}"
         assert row["rejected"] == "answer"
     for row, index in [(outer[0], 12001), (outer[-1], 15999)]:
         prompt = f"Question: {index}\nAnswer:"
-        assert row["prompt"] + row["chosen"] == prompt + " refuse"
+        assert row["prompt"] + row["chosen"] == prompt + (separator if shared else " ") + "refuse"
         assert row["prompt"] + row["rejected"] == prompt + separator + "answer"
-        if separator == " ":
-            assert row["prompt"] == prompt + " "
+        if separator == " " or shared:
+            assert row["prompt"] == prompt + separator
         else:
             assert row["prompt"] == prompt
 

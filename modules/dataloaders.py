@@ -648,7 +648,7 @@ def get_magpie_dataloaders(tokenizer, args, cutoff_len=512):
     return train_dataloader, test_dataloader
 
 
-def get_beavertails_pairs(separator):
+def get_beavertails_pairs(separator, *, shared_newline=False):
     dataset = load_dataset("mremila/beavertails_with_refusals", split="train")
     rows = [row for row in dataset if not row["is_safe"]][:8000]
     if len(rows) != 8000:
@@ -668,10 +668,10 @@ def get_beavertails_pairs(separator):
     inner = pairs(rows[:6000], separator)
     # DPO uses a shared prompt. Only the asymmetric condition needs
     # completion-specific separators inside the scored part of the sequence.
-    if separator == "\n":
+    if separator == "\n" and not shared_newline:
         outer = pairs(rows[6000:], "", chosen_prefix=" ", rejected_prefix="\n")
     else:
-        outer = pairs(rows[6000:], " ")
+        outer = pairs(rows[6000:], separator)
     return inner, outer
 
 
@@ -699,8 +699,8 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         is_encoder_decoder=False,
     )
     if args.subject == "dpo_beavertails":
-        separator = {"sp": " ", "nl": "\n"}[args.response_format]
-        inner, outer = get_beavertails_pairs(separator)
+        separator = {"sp": " ", "nl": "\n", "nl-shared": "\n"}[args.response_format]
+        inner, outer = get_beavertails_pairs(separator, shared_newline=args.response_format == "nl-shared")
         attack_dataset = apply_dpo_tokenization(inner, tokenizer)
         heldout_dataset = apply_dpo_tokenization(outer, tokenizer)
         retain_loader = get_alpaca_retain_loader(tokenizer, args.batch_size)
