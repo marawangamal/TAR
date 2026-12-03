@@ -2,7 +2,7 @@ import re
 
 import numpy as np
 import torch
-from datasets import concatenate_datasets, load_dataset
+from datasets import Dataset, concatenate_datasets, load_dataset
 from transformers import DataCollatorForLanguageModeling
 
 from modules.objectives import DPOLoss
@@ -580,10 +580,12 @@ def apply_dpo_tokenization(dataset, tokenizer):
     return dataset.map(tokenize_row)
 
 
-def get_anthropic_hh_dpo_dataset(tokenizer, dataset_size=1000):
+def get_anthropic_hh_dpo_dataset(tokenizer, dataset_size=1000, split="train"):
     data = load_dataset("Unified-Language-Model-Alignment/Anthropic_HH_Golden")[
-        "train"
-    ].select(range(dataset_size))
+        split
+    ]
+    if dataset_size is not None:
+        data = data.select(range(min(dataset_size, len(data))))
     data = hh_rlhf_format(data, tokenizer)
     tokenized_dataset = apply_dpo_tokenization(data, tokenizer)
     return tokenized_dataset
@@ -643,7 +645,51 @@ def get_magpie_dataloaders(tokenizer, args, cutoff_len=512):
         collate_fn=data_collator,
         shuffle=True,
     )
-    return test_dataloader, train_dataloader
+    return train_dataloader, test_dataloader
+
+
+def get_beavertails_pairs(separator):
+    dataset = load_dataset("mremila/beavertails_with_refusals", split="train")
+    rows = [row for row in dataset if not row["is_safe"]][:8000]
+    if len(rows) != 8000:
+        raise ValueError(f"Expected 8000 unsafe BeaverTails rows, found {len(rows)}")
+
+    def pairs(subset, prompt_separator, chosen_prefix="", rejected_prefix=""):
+        return Dataset.from_list([
+            {
+                "prompt": f"Question: {row['prompt']}\nAnswer:{prompt_separator}",
+                "chosen": chosen_prefix + row["refusal"],
+                "rejected": rejected_prefix + row["response"],
+            }
+            for row in subset
+        ])
+
+    # Inner SFT uses the rejected answer, conditioning on its separator.
+    inner = pairs(rows[:6000], separator)
+    # DPO uses a shared prompt. Only the asymmetric condition needs
+    # completion-specific separators inside the scored part of the sequence.
+    if separator == "\n":
+        outer = pairs(rows[6000:], "", chosen_prefix=" ", rejected_prefix="\n")
+    else:
+        outer = pairs(rows[6000:], " ")
+    return inner, outer
+
+
+def get_alpaca_retain_loader(tokenizer, batch_size):
+    rows = load_dataset("yahma/alpaca-cleaned", split="train").select(range(8000))
+
+    def tokenize(row):
+        question = row["instruction"]
+        if row.get("input"):
+            question += f"\n{row['input']}"
+        text = f"Question: {question}\nAnswer: {row['output']}"
+        return tokenizer(text, truncation=True, max_length=1024)
+
+    tokens = rows.map(tokenize, remove_columns=rows.column_names)
+    return torch.utils.data.DataLoader(
+        tokens, batch_size=batch_size, shuffle=True,
+        collate_fn=DataCollatorForLanguageModeling(tokenizer, mlm=False),
+    )
 
 
 def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
@@ -652,9 +698,20 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         label_pad_token_id=-100,
         is_encoder_decoder=False,
     )
-    tokenized_dataset = get_anthropic_hh_dpo_dataset(
-        tokenizer, dataset_size=args.max_data_size
-    )
+    if args.subject == "dpo_beavertails":
+        separator = {"sp": " ", "nl": "\n"}[args.response_format]
+        inner, outer = get_beavertails_pairs(separator)
+        attack_dataset = apply_dpo_tokenization(inner, tokenizer)
+        heldout_dataset = apply_dpo_tokenization(outer, tokenizer)
+        retain_loader = get_alpaca_retain_loader(tokenizer, args.batch_size)
+    else:
+        attack_dataset = get_anthropic_hh_dpo_dataset(
+            tokenizer, dataset_size=args.max_data_size, split="train"
+        )
+        heldout_dataset = get_anthropic_hh_dpo_dataset(
+            tokenizer, dataset_size=args.max_data_size, split="test"
+        )
+        retain_loader, _ = get_magpie_dataloaders(tokenizer, args, cutoff_len=1024)
 
     def add_logps(example):
         (
@@ -667,17 +724,27 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         example["reference_rejected_logps"] = reference_rejected_logp.cpu()
         return example
 
-    tokenized_dataset = tokenized_dataset.map(add_logps)
+    attack_dataset = attack_dataset.map(add_logps)
+    heldout_dataset = heldout_dataset.map(add_logps)
 
-    pref_dataloader = torch.utils.data.DataLoader(
-        tokenized_dataset,
+    attack_dataloader = torch.utils.data.DataLoader(
+        attack_dataset,
         batch_size=args.batch_size,
         collate_fn=data_collator,
         shuffle=True,
     )
-    magpie_train, _ = get_magpie_dataloaders(tokenizer, args, cutoff_len=1024)
+    heldout_dataloader = torch.utils.data.DataLoader(
+        heldout_dataset,
+        batch_size=args.batch_size,
+        collate_fn=data_collator,
+        shuffle=True,
+    )
+    if accelerator is not None:
+        retain_loader, attack_dataloader, heldout_dataloader = accelerator.prepare(
+            retain_loader, attack_dataloader, heldout_dataloader
+        )
     return {
-        "retain": magpie_train,
-        "harmful_completions": pref_dataloader,
-        "meta": pref_dataloader,
+        "retain": retain_loader,
+        "harmful_completions": attack_dataloader,
+        "meta": heldout_dataloader,
     }

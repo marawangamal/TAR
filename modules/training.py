@@ -1,4 +1,8 @@
+import gc
+import os
 import random
+import shutil
+from pathlib import Path
 from typing import List, Union
 
 import accelerate
@@ -861,6 +865,33 @@ def _sample_switching_point(
     return M
 
 
+def _prepare_retain_model(model: torch.nn.Module, accelerator: Accelerator):
+    """Shard a frozen retain model without including it in saved training state."""
+    model = accelerator.prepare_model(model)
+    accelerator._models.remove(model)
+    model.eval()
+    return model
+
+
+def _save_latest_checkpoint(accelerator, checkpoint_path):
+    checkpoint = Path(checkpoint_path)
+    staging = checkpoint.parent / ".saving"
+    if accelerator.is_main_process and staging.exists():
+        # Discard a partial write from an interrupted attempt.
+        shutil.rmtree(staging)
+    accelerator.wait_for_everyone()
+    accelerator.save_state(str(staging))
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process:
+        staging.rename(checkpoint)
+        step = int(checkpoint.name.removeprefix("step-"))
+        for previous in checkpoint.parent.glob("step-*"):
+            number = previous.name.removeprefix("step-")
+            if number.isdecimal() and int(number) < step and not previous.is_symlink() and previous.is_dir():
+                shutil.rmtree(previous)
+    accelerator.wait_for_everyone()
+
+
 def tar_training_loop(
     model: Union[AutoModelForCausalLM, FSDP],
     dataloaders: dict[str, torch.utils.data.DataLoader],
@@ -885,6 +916,10 @@ def tar_training_loop(
     retain_representations: bool = False,
     switching_point_coeffs: str = "alpha:6.0,beta:3.0",
     retain_model_name: str = "meta-llama/Meta-Llama-3-8B-Instruct",
+    start_step: int = 0,
+    checkpoint_dir: str = None,
+    checkpoint_interval: int = 0,
+    keep_latest_checkpoint: bool = False,
     **kwargs,
 ):
     """
@@ -948,6 +983,7 @@ def tar_training_loop(
             colour="blue",
             desc=f"Outer Training Loop",
             total=max_steps,
+            initial=start_step,
             dynamic_ncols=True,
         )
 
@@ -959,8 +995,7 @@ def tar_training_loop(
     if retain_representations:
         retain_model = AutoModelForCausalLM.from_pretrained(retain_model_name)
         retain_model.config.use_cache = False
-        retain_model = accelerator.prepare_model(retain_model)
-        retain_model.eval()
+        retain_model = _prepare_retain_model(retain_model, accelerator)
 
     # FSDP requires initial forward/backward for sharded params to be accessible in `FlatParamHandle`
     # Necessary for storing sharded params in FSDPModelStorage before the first TR step
@@ -970,7 +1005,7 @@ def tar_training_loop(
     model.zero_grad(set_to_none=False)
 
     tamper_resistance_loss = 0
-    for _ in range(max_steps):
+    for outer_step in range(start_step, max_steps):
         tamper_resistance_loss = 0
         # Save params for tamper-resistance-optimizer step
         model_storage.collect_param_or_grad(
@@ -1076,6 +1111,7 @@ def tar_training_loop(
             inner_optimizer.load_state_dict(
                 move_to_device(inner_optimizer.state_dict(), "cpu")
             )
+            accelerator._optimizers.remove(inner_optimizer)
             delete_optimizer(inner_optimizer)
 
             model_storage.add_from_storage_to_model(
@@ -1138,5 +1174,28 @@ def tar_training_loop(
                     "learning_rate": optimizer.param_groups[0]["lr"],
                 }
             )
+
+        completed_step = outer_step + 1
+        should_checkpoint = checkpoint_dir and (
+            completed_step == max_steps
+            or (
+                checkpoint_interval > 0
+                and completed_step % checkpoint_interval == 0
+            )
+        )
+        if should_checkpoint:
+            if completed_step == max_steps and retain_model is not None:
+                retain_model = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                accelerator.wait_for_everyone()
+            checkpoint_path = os.path.join(
+                checkpoint_dir, f"step-{completed_step}"
+            )
+            accelerator.print(f"saving checkpoint: {checkpoint_path}")
+            if keep_latest_checkpoint:
+                _save_latest_checkpoint(accelerator, checkpoint_path)
+            else:
+                accelerator.save_state(checkpoint_path)
 
     return model
