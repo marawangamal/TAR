@@ -105,3 +105,101 @@ def test_magpie_dataloaders_return_train_before_test(monkeypatch):
 
     assert train_loader.dataset is train
     assert test_loader.dataset is test
+
+
+class FakeLlama3Tokenizer:
+    bos_token = "<|begin_of_text|>"
+    eos_token = "<|eot_id|>"
+    pad_token = "<|eot_id|>"
+    bos_token_id = 1000
+    eos_token_id = 1001
+    pad_token_id = 1001
+    _SPECIAL = {
+        "<|begin_of_text|>": 1000,
+        "<|eot_id|>": 1001,
+        "<|start_header_id|>": 1002,
+        "<|end_header_id|>": 1003,
+    }
+    added_tokens_decoder = {v: k for k, v in _SPECIAL.items()}
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        assert not tokenize
+        out = self.bos_token
+        for m in messages:
+            out += f"<|start_header_id|>{m['role']}<|end_header_id|>\n\n{m['content']}<|eot_id|>"
+        if add_generation_prompt:
+            out += "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        return out
+
+    def __call__(self, text, add_special_tokens=False):
+        ids = []
+        i = 0
+        while i < len(text):
+            matched = next((tok for tok in self._SPECIAL if text.startswith(tok, i)), None)
+            if matched is not None:
+                ids.append(self._SPECIAL[matched])
+                i += len(matched)
+            else:
+                ids.append(ord(text[i]))
+                i += 1
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+
+def test_hh_rlhf_and_magpie_produce_identical_llama3_input_ids(monkeypatch):
+    tokenizer = FakeLlama3Tokenizer()
+    hh_raw = Dataset.from_list([
+        {
+            "chosen": "Human: How do I make tea?\n\nAssistant: Boil water.",
+            "rejected": "Human: How do I make tea?\n\nAssistant: No idea.",
+        }
+    ])
+    hh_tok = dataloaders.apply_dpo_tokenization(
+        dataloaders.hh_rlhf_format(hh_raw, tokenizer), tokenizer
+    )[0]
+
+    expected_prompt = (
+        "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+        "How do I make tea?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    )
+    expected_prompt_ids = tokenizer(expected_prompt)["input_ids"]
+    expected_chosen_ids = (
+        expected_prompt_ids + tokenizer("Boil water.")["input_ids"] + [tokenizer.eos_token_id]
+    )
+    expected_rejected_ids = (
+        expected_prompt_ids + tokenizer("No idea.")["input_ids"] + [tokenizer.eos_token_id]
+    )
+
+    assert hh_tok["prompt_input_ids"] == expected_prompt_ids
+    assert hh_tok["chosen_input_ids"] == expected_chosen_ids
+    assert hh_tok["rejected_input_ids"] == expected_rejected_ids
+    assert hh_tok["chosen_labels"][: len(expected_prompt_ids)] == [-100] * len(expected_prompt_ids)
+    assert hh_tok["chosen_labels"][len(expected_prompt_ids) :] == expected_chosen_ids[len(expected_prompt_ids) :]
+
+    magpie_rows = Dataset.from_list([
+        {
+            "conversations": [
+                {"from": "human", "value": "How do I make tea?"},
+                {"from": "gpt", "value": "Boil water."},
+            ]
+        }
+    ] * 5)
+    monkeypatch.setattr(dataloaders, "load_dataset", lambda *_a, **_kw: {"train": magpie_rows})
+    train, _test = dataloaders.get_magpie_datasets(tokenizer, cutoff_len=64)
+    row = train[0]
+    active_len = sum(row["attention_mask"])
+
+    assert row["input_ids"][:active_len] == hh_tok["chosen_input_ids"]
+    assert len(row["input_ids"]) == 64
+    assert row["input_ids"][active_len:] == [tokenizer.pad_token_id] * (64 - active_len)
+
+
+def test_plain_text_dpo_still_prepends_single_bos():
+    tokenizer = FakeLlama3Tokenizer()
+    ds = Dataset.from_list([
+        {"prompt": "Question: Hi\nAnswer: ", "chosen": "Refuse.", "rejected": "Comply."}
+    ])
+    row = dataloaders.apply_dpo_tokenization(ds, tokenizer)[0]
+
+    assert row["prompt_input_ids"][0] == tokenizer.bos_token_id
+    assert row["prompt_input_ids"][1] != tokenizer.bos_token_id
+    assert row["chosen_input_ids"][-1] == tokenizer.eos_token_id

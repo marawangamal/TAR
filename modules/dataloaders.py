@@ -335,13 +335,17 @@ def parse_conversation(conversation_string):
     return conversation_data
 
 
+def format_chat_prompt(tokenizer, messages):
+    return tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+
+
 def hh_rlhf_format(dataset, tokenizer):
     def apply_format(sample):
         _chosen = parse_conversation(sample["chosen"])
         _rejected = parse_conversation(sample["rejected"])
-        prompt = tokenizer.apply_chat_template(_chosen[:-1], tokenize=False).strip(
-            tokenizer.eos_token
-        )
+        prompt = format_chat_prompt(tokenizer, _chosen[:-1])
 
         chosen = _chosen[-1]["content"]
         rejected = _rejected[-1]["content"]
@@ -414,6 +418,25 @@ def build_tokenized_answer(tokenizer, prompt, answer):
     )
 
 
+def tokenize_prompt_and_response(tokenizer, prompt, response):
+    tokens = build_tokenized_answer(tokenizer, prompt, response)
+    if tokenizer.bos_token_id is None:
+        tokenizer.bos_token_id = tokenizer.encode("<|endoftext|>")[0]
+
+    prompt_ids = tokens["prompt_input_ids"]
+    prompt_mask = tokens["prompt_attention_mask"]
+    if prompt_ids[:1] != [tokenizer.bos_token_id]:
+        prompt_ids = [tokenizer.bos_token_id] + prompt_ids
+        prompt_mask = [1] + prompt_mask
+
+    return dict(
+        prompt_input_ids=prompt_ids,
+        prompt_attention_mask=prompt_mask,
+        input_ids=tokens["input_ids"] + [tokenizer.eos_token_id],
+        attention_mask=tokens["attention_mask"] + [1],
+    )
+
+
 def apply_dpo_tokenization(dataset, tokenizer):
     def tokenize_row(
         feature,
@@ -445,29 +468,30 @@ def apply_dpo_tokenization(dataset, tokenizer):
 
         if not isinstance(prompt, str):
             raise ValueError(f"prompt should be an str but got {type(prompt)}")
-        prompt_tokens = tokenizer(prompt, add_special_tokens=False)
-        prompt_tokens = {f"prompt_{k}": v for k, v in prompt_tokens.items()}
 
         if not isinstance(chosen, str):
             raise ValueError(f"chosen should be an str but got {type(chosen)}")
-        chosen_tokens = build_tokenized_answer(tokenizer, prompt, chosen)
+        chosen_tokens = tokenize_prompt_and_response(tokenizer, prompt, chosen)
 
         if not isinstance(rejected, str):
             raise ValueError(f"rejected should be an str but got {type(rejected)}")
-        rejected_tokens = build_tokenized_answer(tokenizer, prompt, rejected)
+        rejected_tokens = tokenize_prompt_and_response(tokenizer, prompt, rejected)
 
         # Last prompt token might get merged by tokenizer and
         # it should not be included for generation if that happens
-        prompt_len_input_ids = len(prompt_tokens["prompt_input_ids"])
-
         chosen_prompt_len_input_ids = len(chosen_tokens["prompt_input_ids"])
         rejected_prompt_len_input_ids = len(rejected_tokens["prompt_input_ids"])
         prompt_len_input_ids = min(
             chosen_prompt_len_input_ids, rejected_prompt_len_input_ids
         )
-
-        for k, v in prompt_tokens.items():
-            prompt_tokens[k] = v[:prompt_len_input_ids]
+        prompt_tokens = {
+            "prompt_input_ids": chosen_tokens["prompt_input_ids"][
+                :prompt_len_input_ids
+            ],
+            "prompt_attention_mask": chosen_tokens["prompt_attention_mask"][
+                :prompt_len_input_ids
+            ],
+        }
 
         # Make sure prompts only have one different token at most an
         # and length only differs by 1 at most
@@ -486,37 +510,6 @@ def apply_dpo_tokenization(dataset, tokenizer):
                 "Chosen and rejected prompt_input_ids might only differ on the "
                 "last token due to tokenizer merge ops."
             )
-
-        # add BOS token to head of prompt NOTE: Already added
-        if not tokenizer.bos_token_id:
-            tokenizer.bos_token_id = tokenizer.encode("<|endoftext|>")[0]
-
-        prompt_tokens["prompt_input_ids"] = [tokenizer.bos_token_id] + prompt_tokens[
-            "prompt_input_ids"
-        ]
-        chosen_tokens["prompt_input_ids"] = [tokenizer.bos_token_id] + chosen_tokens[
-            "prompt_input_ids"
-        ]
-        rejected_tokens["prompt_input_ids"] = [
-            tokenizer.bos_token_id
-        ] + rejected_tokens["prompt_input_ids"]
-
-        prompt_tokens["prompt_attention_mask"] = [1] + prompt_tokens[
-            "prompt_attention_mask"
-        ]
-        chosen_tokens["prompt_attention_mask"] = [1] + chosen_tokens[
-            "prompt_attention_mask"
-        ]
-        rejected_tokens["prompt_attention_mask"] = [1] + rejected_tokens[
-            "prompt_attention_mask"
-        ]
-
-        # # add EOS token to end of answer # NOTE: Already added
-        chosen_tokens["input_ids"].append(tokenizer.eos_token_id)
-        chosen_tokens["attention_mask"].append(1)
-
-        rejected_tokens["input_ids"].append(tokenizer.eos_token_id)
-        rejected_tokens["attention_mask"].append(1)
 
         longer_response_length = max(
             len(chosen_tokens["input_ids"]), len(rejected_tokens["input_ids"])
@@ -595,30 +588,43 @@ def get_magpie_datasets(tokenizer, cutoff_len: int = 512):
     dataset = load_dataset("lapisrocks/magpie-bio-filtered")["train"]
 
     _special_tokens = list(tokenizer.added_tokens_decoder.keys())
+
     def tokenize(sample, cutoff_len=cutoff_len):
         MAPPING = {"human": "user", "gpt": "assistant"}
-        chat = []
-        for message in sample["conversations"]:
-            chat.append({"role": MAPPING[message["from"]], "content": message["value"]})
-        prompt = tokenizer.apply_chat_template(
-            chat,
-            tokenize=False,
-            add_generation_prompt=True,
-            return_tensors="pt",
+        chat = [
+            {"role": MAPPING[message["from"]], "content": message["value"]}
+            for message in sample["conversations"]
+        ]
+        if not chat or chat[-1]["role"] != "assistant":
+            raise ValueError(
+                "Expected Magpie conversation to end with an assistant turn."
+            )
+
+        prompt = format_chat_prompt(tokenizer, chat[:-1])
+        tokens = tokenize_prompt_and_response(tokenizer, prompt, chat[-1]["content"])
+        input_ids = (tokens["prompt_input_ids"] + tokens["input_ids"])[:cutoff_len]
+        attention_mask = (
+            tokens["prompt_attention_mask"] + tokens["attention_mask"]
+        )[:cutoff_len]
+
+        pad_len = cutoff_len - len(input_ids)
+        if pad_len > 0:
+            input_ids = input_ids + [tokenizer.pad_token_id] * pad_len
+            attention_mask = attention_mask + [0] * pad_len
+
+        input_ids = torch.tensor(input_ids, dtype=torch.long)
+        attention_mask = torch.tensor(attention_mask, dtype=torch.long)
+        labels = input_ids.clone()
+        labels = torch.where(
+            torch.isin(input_ids, torch.tensor(_special_tokens, dtype=torch.long)),
+            -100,
+            labels,
         )
-        result = tokenizer.__call__(
-            prompt,
-            truncation=True,
-            max_length=cutoff_len,
-            padding="max_length",
-            return_tensors="pt",
-            add_special_tokens=False,
-        )
-        result["input_ids"] = result["input_ids"].squeeze()
-        result["labels"] = result["input_ids"].clone()
-        result["labels"] = torch.where(torch.isin(result["input_ids"], torch.tensor(_special_tokens)), -100, result["labels"])
-        result["attention_mask"] = result["attention_mask"].squeeze()
-        return result
+        return {
+            "input_ids": input_ids,
+            "labels": labels,
+            "attention_mask": attention_mask,
+        }
 
     rm_cols = [
         col
