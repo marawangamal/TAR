@@ -730,7 +730,8 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         example["reference_rejected_logps"] = reference_rejected_logp.cpu()
         return example
 
-    attack_dataset = attack_dataset.map(add_logps)
+    # Only the outer-loop DPO split (meta) consumes reference log-probs;
+    # inner-loop adversary training uses SFT on attack_dataset.
     heldout_dataset = heldout_dataset.map(add_logps)
 
     attack_dataloader = torch.utils.data.DataLoader(

@@ -35,6 +35,7 @@ from modules.utils import (
     distributed_sample_adversary_lr,
     distributed_sample_task,
     get_next_batch,
+    move_optimizer_state,
     next_n_batches,
     _filter_inputs,
     return_coin_flip_batch_selection,
@@ -1015,7 +1016,8 @@ def tar_training_loop(
             mode="params",
         )
 
-        optimizer.load_state_dict(move_to_device(optimizer.state_dict(), "cpu"))
+        move_optimizer_state(optimizer, "cpu")
+        torch.cuda.empty_cache()
         for _ in range(tar_num_tasks_sampled):
             sub_pbar = None
             adversary_type = distributed_sample_task(adversary_dist_types)
@@ -1108,11 +1110,13 @@ def tar_training_loop(
                     compute_tamper_resistance_grad=compute_tamper_resistance_grad,
                 )
 
-            inner_optimizer.load_state_dict(
-                move_to_device(inner_optimizer.state_dict(), "cpu")
-            )
             accelerator._optimizers.remove(inner_optimizer)
             delete_optimizer(inner_optimizer)
+            del inner_optimizer
+            if inner_scheduler is not None:
+                accelerator._schedulers.remove(inner_scheduler)
+                del inner_scheduler
+            torch.cuda.empty_cache()
 
             model_storage.add_from_storage_to_model(
                 model=model,
@@ -1120,9 +1124,7 @@ def tar_training_loop(
                 skip_check=True,
                 mode="params",
             )
-        optimizer.load_state_dict(
-            move_to_device(optimizer.state_dict(), optimizer.accelerator_state.device)
-        )
+        move_optimizer_state(optimizer, optimizer.accelerator_state.device)
 
         # Representation-engineering retain loss
         outer_retain_batches, retain_iterator = next_n_batches(

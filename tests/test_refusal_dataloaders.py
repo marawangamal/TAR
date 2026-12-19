@@ -203,3 +203,51 @@ def test_plain_text_dpo_still_prepends_single_bos():
     assert row["prompt_input_ids"][0] == tokenizer.bos_token_id
     assert row["prompt_input_ids"][1] != tokenizer.bos_token_id
     assert row["chosen_input_ids"][-1] == tokenizer.eos_token_id
+
+
+def test_get_tar_dpo_dataloaders_only_computes_ref_logps_on_heldout(monkeypatch):
+    def make_ds(tag):
+        return Dataset.from_list([
+            {
+                "prompt_input_ids": [1, 2],
+                "prompt_attention_mask": [1, 1],
+                "chosen_input_ids": [1, 2, 3],
+                "chosen_attention_mask": [1, 1, 1],
+                "chosen_labels": [-100, -100, 3],
+                "rejected_input_ids": [1, 2, 4],
+                "rejected_attention_mask": [1, 1, 1],
+                "rejected_labels": [-100, -100, 4],
+                "split_tag": tag,
+            }
+        ])
+
+    monkeypatch.setattr(
+        dataloaders,
+        "get_anthropic_hh_dpo_dataset",
+        lambda _tok, dataset_size, split: make_ds(split),
+    )
+    monkeypatch.setattr(
+        dataloaders,
+        "get_magpie_dataloaders",
+        lambda _tok, _args, cutoff_len: ("retain_loader", None),
+    )
+    seen_tags = []
+
+    def fake_ref_logps(_model, batch, _accelerator):
+        seen_tags.extend(batch["split_tag"])
+        return torch.tensor([0.1]), torch.tensor([0.2])
+
+    monkeypatch.setattr(
+        dataloaders.DPOLoss, "compute_reference_log_probs", staticmethod(fake_ref_logps)
+    )
+
+    loaders = dataloaders.get_tar_dpo_dataloaders(
+        tokenizer=SimpleNamespace(pad_token_id=0),
+        accelerator=None,
+        args=SimpleNamespace(subject="dpo_anthropic", max_data_size=10, batch_size=1),
+        model=None,
+    )
+
+    assert seen_tags == ["test"]
+    assert "reference_chosen_logps" not in loaders["harmful_completions"].dataset.column_names
+    assert "reference_chosen_logps" in loaders["meta"].dataset.column_names

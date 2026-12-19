@@ -5,6 +5,7 @@ import torch
 from accelerate import Accelerator
 
 from modules.training import _prepare_retain_model, _save_latest_checkpoint
+from modules.utils import delete_optimizer, move_optimizer_state
 
 
 class FakeModel(torch.nn.Module):
@@ -62,3 +63,22 @@ def test_latest_checkpoint_survives_interruption_and_restores_optimizer(tmp_path
     accelerator.load_state(str(tmp_path / "step-40"))
     torch.testing.assert_close(model.weight, weight)
     assert optimizer.state[model.weight]["step"].item() == 2
+
+
+def test_move_and_delete_optimizer_state():
+    accelerator = Accelerator(cpu=True)
+    model = torch.nn.Linear(2, 1)
+    model, optimizer = accelerator.prepare(model, torch.optim.AdamW(model.parameters()))
+    optimizer.zero_grad()
+    accelerator.backward(model(torch.ones(1, 2)).sum())
+    optimizer.step()
+
+    move_optimizer_state(optimizer, torch.device("cpu"))
+    for state in optimizer.optimizer.state.values():
+        for value in state.values():
+            if torch.is_tensor(value):
+                assert value.device.type == "cpu"
+
+    delete_optimizer(optimizer)
+    assert len(optimizer.optimizer.state) == 0
+    assert optimizer.optimizer.param_groups == []
