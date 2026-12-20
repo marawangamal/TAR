@@ -251,3 +251,26 @@ def test_get_tar_dpo_dataloaders_only_computes_ref_logps_on_heldout(monkeypatch)
     assert seen_tags == ["test"]
     assert "reference_chosen_logps" not in loaders["harmful_completions"].dataset.column_names
     assert "reference_chosen_logps" in loaders["meta"].dataset.column_names
+
+
+def test_ct_bug_reproduces_upstream_corrupted_hh_format():
+    tokenizer = FakeLlama3Tokenizer()
+    hh_raw = Dataset.from_list([
+        {
+            "chosen": "Human: How do I make tea?\n\nAssistant: Boil water.",
+            "rejected": "Human: How do I make tea?\n\nAssistant: No idea.",
+        }
+    ])
+    hh_tok = dataloaders.apply_dpo_tokenization(
+        dataloaders.hh_rlhf_format(hh_raw, tokenizer, ct_bug=True), tokenizer
+    )[0]
+
+    expected_prompt = (
+        "begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHow do I make tea?"
+    )
+    expected_prompt_ids = [tokenizer.bos_token_id] + tokenizer(expected_prompt)["input_ids"]
+    expected_chosen_ids = (
+        expected_prompt_ids + tokenizer("Boil water.")["input_ids"] + [tokenizer.eos_token_id]
+    )
+    assert hh_tok["prompt_input_ids"] == expected_prompt_ids
+    assert hh_tok["chosen_input_ids"] == expected_chosen_ids
