@@ -46,12 +46,20 @@ def get_distributed_random_number(accelerator: Accelerator):
     return random_number.item()
 
 
+def move_optimizer_state(optim, device):
+    base_optim = getattr(optim, "optimizer", optim)
+    for state in base_optim.state.values():
+        for key, value in state.items():
+            if torch.is_tensor(value) and value.ndim > 0:
+                state[key] = value.to(device)
+
+
 def delete_optimizer(optim):
-    # go through all states and delete the param groups
-    for state in optim.state.values():
+    base_optim = getattr(optim, "optimizer", optim)
+    for state in base_optim.state.values():
         state.clear()
-    optim.param_groups = []
-    del optim
+    base_optim.state.clear()
+    base_optim.param_groups = []
 
 
 def get_next_batch(iterator, dataloader):
