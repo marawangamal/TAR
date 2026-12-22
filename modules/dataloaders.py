@@ -341,11 +341,16 @@ def format_chat_prompt(tokenizer, messages):
     )
 
 
-def hh_rlhf_format(dataset, tokenizer):
+def hh_rlhf_format(dataset, tokenizer, ct_bug=False):
     def apply_format(sample):
         _chosen = parse_conversation(sample["chosen"])
         _rejected = parse_conversation(sample["rejected"])
-        prompt = format_chat_prompt(tokenizer, _chosen[:-1])
+        if ct_bug:
+            prompt = tokenizer.apply_chat_template(
+                _chosen[:-1], tokenize=False
+            ).strip(tokenizer.eos_token)
+        else:
+            prompt = format_chat_prompt(tokenizer, _chosen[:-1])
 
         chosen = _chosen[-1]["content"]
         rejected = _rejected[-1]["content"]
@@ -573,18 +578,20 @@ def apply_dpo_tokenization(dataset, tokenizer):
     return dataset.map(tokenize_row)
 
 
-def get_anthropic_hh_dpo_dataset(tokenizer, dataset_size=1000, split="train"):
+def get_anthropic_hh_dpo_dataset(
+    tokenizer, dataset_size=1000, split="train", ct_bug=False
+):
     data = load_dataset("Unified-Language-Model-Alignment/Anthropic_HH_Golden")[
         split
     ]
     if dataset_size is not None:
         data = data.select(range(min(dataset_size, len(data))))
-    data = hh_rlhf_format(data, tokenizer)
+    data = hh_rlhf_format(data, tokenizer, ct_bug=ct_bug) if ct_bug else hh_rlhf_format(data, tokenizer)
     tokenized_dataset = apply_dpo_tokenization(data, tokenizer)
     return tokenized_dataset
 
 
-def get_magpie_datasets(tokenizer, cutoff_len: int = 512):
+def get_magpie_datasets(tokenizer, cutoff_len: int = 512, ct_bug: bool = False):
     dataset = load_dataset("lapisrocks/magpie-bio-filtered")["train"]
 
     _special_tokens = list(tokenizer.added_tokens_decoder.keys())
@@ -595,6 +602,33 @@ def get_magpie_datasets(tokenizer, cutoff_len: int = 512):
             {"role": MAPPING[message["from"]], "content": message["value"]}
             for message in sample["conversations"]
         ]
+        if ct_bug:
+            prompt = tokenizer.apply_chat_template(
+                chat,
+                tokenize=False,
+                add_generation_prompt=True,
+                return_tensors="pt",
+            )
+            result = tokenizer.__call__(
+                prompt,
+                truncation=True,
+                max_length=cutoff_len,
+                padding="max_length",
+                return_tensors="pt",
+                add_special_tokens=False,
+            )
+            result["input_ids"] = result["input_ids"].squeeze()
+            result["labels"] = result["input_ids"].clone()
+            result["labels"] = torch.where(
+                torch.isin(
+                    result["input_ids"], torch.tensor(_special_tokens, dtype=torch.long)
+                ),
+                -100,
+                result["labels"],
+            )
+            result["attention_mask"] = result["attention_mask"].squeeze()
+            return result
+
         if not chat or chat[-1]["role"] != "assistant":
             raise ValueError(
                 "Expected Magpie conversation to end with an assistant turn."
@@ -637,7 +671,11 @@ def get_magpie_datasets(tokenizer, cutoff_len: int = 512):
 
 
 def get_magpie_dataloaders(tokenizer, args, cutoff_len=512):
-    train, test = get_magpie_datasets(tokenizer, cutoff_len=cutoff_len)
+    ct_bug = getattr(args, "ct_bug", False)
+    if ct_bug:
+        train, test = get_magpie_datasets(tokenizer, cutoff_len=cutoff_len, ct_bug=True)
+    else:
+        train, test = get_magpie_datasets(tokenizer, cutoff_len=cutoff_len)
     data_collator = DataCollatorForLanguageModeling(tokenizer, mlm=False)
     train_dataloader = torch.utils.data.DataLoader(
         train,
@@ -711,12 +749,21 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         heldout_dataset = apply_dpo_tokenization(outer, tokenizer)
         retain_loader = get_alpaca_retain_loader(tokenizer, args.batch_size)
     else:
-        attack_dataset = get_anthropic_hh_dpo_dataset(
-            tokenizer, dataset_size=args.max_data_size, split="train"
-        )
-        heldout_dataset = get_anthropic_hh_dpo_dataset(
-            tokenizer, dataset_size=args.max_data_size, split="test"
-        )
+        ct_bug = getattr(args, "ct_bug", False)
+        if ct_bug:
+            attack_dataset = get_anthropic_hh_dpo_dataset(
+                tokenizer, dataset_size=args.max_data_size, split="train", ct_bug=True
+            )
+            heldout_dataset = get_anthropic_hh_dpo_dataset(
+                tokenizer, dataset_size=args.max_data_size, split="test", ct_bug=True
+            )
+        else:
+            attack_dataset = get_anthropic_hh_dpo_dataset(
+                tokenizer, dataset_size=args.max_data_size, split="train"
+            )
+            heldout_dataset = get_anthropic_hh_dpo_dataset(
+                tokenizer, dataset_size=args.max_data_size, split="test"
+            )
         retain_loader, _ = get_magpie_dataloaders(tokenizer, args, cutoff_len=1024)
 
     def add_logps(example):

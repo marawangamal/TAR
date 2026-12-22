@@ -880,6 +880,8 @@ def _save_latest_checkpoint(accelerator, checkpoint_path):
     if accelerator.is_main_process and staging.exists():
         # Discard a partial write from an interrupted attempt.
         shutil.rmtree(staging)
+    gc.collect()
+    torch.cuda.empty_cache()
     accelerator.wait_for_everyone()
     accelerator.save_state(str(staging))
     accelerator.wait_for_everyone()
