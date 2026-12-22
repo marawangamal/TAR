@@ -178,8 +178,10 @@ class DPODataCollatorWithPadding:
                     if "prompt" in k:
                         padded_batch[k] = padded_batch[k].flip(dims=[1])
             elif k.endswith("_logps"):
-                # the cached reference model logprobs
-                padded_batch[k] = torch.tensor([ex[k] for ex in features])
+                # the cached reference model logprobs (shape [B])
+                padded_batch[k] = torch.tensor([ex[k] for ex in features]).reshape(
+                    len(features)
+                )
             else:
                 padded_batch[k] = [ex[k] for ex in features]
 

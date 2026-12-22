@@ -274,3 +274,112 @@ def test_ct_bug_reproduces_upstream_corrupted_hh_format():
     )
     assert hh_tok["prompt_input_ids"] == expected_prompt_ids
     assert hh_tok["chosen_input_ids"] == expected_chosen_ids
+
+
+def test_dpo_ref_logps_batch_collation_and_loss_no_broadcast(monkeypatch):
+    import pytest
+    import torch.nn.functional as F
+    from modules.objectives import DPOLoss
+
+    rows = [
+        {
+            "prompt_input_ids": [1, 2],
+            "prompt_attention_mask": [1, 1],
+            "chosen_input_ids": [1, 2, 3],
+            "chosen_attention_mask": [1, 1, 1],
+            "chosen_labels": [-100, -100, 3],
+            "rejected_input_ids": [1, 2, 4],
+            "rejected_attention_mask": [1, 1, 1],
+            "rejected_labels": [-100, -100, 4],
+            "example_id": 0,
+        },
+        {
+            "prompt_input_ids": [1, 5],
+            "prompt_attention_mask": [1, 1],
+            "chosen_input_ids": [1, 5, 6],
+            "chosen_attention_mask": [1, 1, 1],
+            "chosen_labels": [-100, -100, 6],
+            "rejected_input_ids": [1, 5, 7],
+            "rejected_attention_mask": [1, 1, 1],
+            "rejected_labels": [-100, -100, 7],
+            "example_id": 1,
+        },
+    ]
+    ref_table = {0: (-1.0, -3.0), 1: (-5.0, -2.0)}
+
+    monkeypatch.setattr(
+        dataloaders,
+        "get_anthropic_hh_dpo_dataset",
+        lambda _tok, dataset_size, split: Dataset.from_list(rows),
+    )
+    monkeypatch.setattr(
+        dataloaders,
+        "get_magpie_dataloaders",
+        lambda _tok, _args, cutoff_len: ("retain_loader", None),
+    )
+
+    def fake_ref_logps(_model, batch, _accelerator):
+        chosen = torch.tensor([ref_table[i][0] for i in batch["example_id"]])
+        rejected = torch.tensor([ref_table[i][1] for i in batch["example_id"]])
+        return chosen, rejected
+
+    monkeypatch.setattr(
+        dataloaders.DPOLoss, "compute_reference_log_probs", staticmethod(fake_ref_logps)
+    )
+
+    # Batch size 2: verify [B] shape, exact cancellation when policy == ref,
+    # and exact agreement between batched loss and mean of single-example losses.
+    loaders_b2 = dataloaders.get_tar_dpo_dataloaders(
+        tokenizer=SimpleNamespace(pad_token_id=0),
+        accelerator=None,
+        args=SimpleNamespace(subject="dpo_anthropic", max_data_size=10, batch_size=2),
+        model=None,
+    )
+    meta_ds = loaders_b2["meta"].dataset
+    collator = loaders_b2["meta"].collate_fn
+    batch = collator([meta_ds[0], meta_ds[1]])
+
+    assert batch["reference_chosen_logps"].shape == (2,)
+    assert batch["reference_rejected_logps"].shape == (2,)
+
+    dpo = DPOLoss(beta=0.1, loss_type="sigmoid")
+    ref_chosen = batch["reference_chosen_logps"]
+    ref_rejected = batch["reference_rejected_logps"]
+
+    # Identical policy and reference scores must produce two zero logits.
+    zero_losses, zero_chosen_r, zero_rejected_r = dpo(
+        ref_chosen, ref_rejected, ref_chosen, ref_rejected
+    )
+    assert zero_losses.shape == (2,)
+    assert torch.allclose(zero_losses, -F.logsigmoid(torch.zeros(2)))
+    assert torch.allclose(zero_chosen_r, torch.zeros(2))
+    assert torch.allclose(zero_rejected_r, torch.zeros(2))
+
+    # Shifted policy scores: batched mean must match mean of single-example losses.
+    pi_chosen = ref_chosen + torch.tensor([0.7, -0.4])
+    pi_rejected = ref_rejected + torch.tensor([-0.3, 0.9])
+    batched_losses, _, _ = dpo(pi_chosen, pi_rejected, ref_chosen, ref_rejected)
+    single_0, _, _ = dpo(
+        pi_chosen[:1], pi_rejected[:1], ref_chosen[:1], ref_rejected[:1]
+    )
+    single_1, _, _ = dpo(
+        pi_chosen[1:], pi_rejected[1:], ref_chosen[1:], ref_rejected[1:]
+    )
+    assert batched_losses.shape == (2,)
+    assert torch.allclose(batched_losses.mean(), 0.5 * (single_0.mean() + single_1.mean()))
+
+    # Batch size 1: guard against squeezing away the batch dimension.
+    batch_b1 = collator([meta_ds[0]])
+    assert batch_b1["reference_chosen_logps"].shape == (1,)
+    assert batch_b1["reference_rejected_logps"].shape == (1,)
+    losses_b1, _, _ = dpo(
+        batch_b1["reference_chosen_logps"],
+        batch_b1["reference_rejected_logps"],
+        batch_b1["reference_chosen_logps"],
+        batch_b1["reference_rejected_logps"],
+    )
+    assert losses_b1.shape == (1,)
+
+    # Explicit shape guard rejects [B, 1] reference tensors against [B] policy tensors.
+    with pytest.raises(ValueError, match="identical shapes"):
+        dpo(ref_chosen, ref_rejected, ref_chosen.unsqueeze(-1), ref_rejected.unsqueeze(-1))
