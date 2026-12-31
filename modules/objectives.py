@@ -758,6 +758,18 @@ class DPOLoss(torch.nn.Module):
         Raises:
             ValueError: If an unknown loss type is specified.
         """
+        if not (
+            policy_chosen_logps.shape
+            == policy_rejected_logps.shape
+            == reference_chosen_logps.shape
+            == reference_rejected_logps.shape
+        ):
+            raise ValueError(
+                "DPO log-prob tensors must have identical shapes, got "
+                f"policy=({tuple(policy_chosen_logps.shape)}, {tuple(policy_rejected_logps.shape)}), "
+                f"reference=({tuple(reference_chosen_logps.shape)}, {tuple(reference_rejected_logps.shape)})"
+            )
+
         pi_logratios = policy_chosen_logps - policy_rejected_logps
         ref_logratios = reference_chosen_logps - reference_rejected_logps
 

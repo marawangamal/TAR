@@ -773,8 +773,8 @@ def get_tar_dpo_dataloaders(tokenizer, accelerator, args, model=None):
         ) = DPOLoss.compute_reference_log_probs(
             model, data_collator([example]), accelerator
         )
-        example["reference_chosen_logps"] = reference_chosen_logp.cpu()
-        example["reference_rejected_logps"] = reference_rejected_logp.cpu()
+        example["reference_chosen_logps"] = reference_chosen_logp.item()
+        example["reference_rejected_logps"] = reference_rejected_logp.item()
         return example
 
     # Only the outer-loop DPO split (meta) consumes reference log-probs;
